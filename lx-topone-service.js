@@ -1,60 +1,62 @@
-// LX (XingHai) topone service v2 — robust fixes:
-// 1. XingHai token: never cache a bad/empty token; on fetch failure keep old token if any; retry once.
-// 2. Admin token: refresh on 401/empty search result (don't cache a dead token forever).
-// 3. Try ALL kugou/migu candidates (up to 10), each at 320k then 128k.
-// 4. If XingHai fails for a candidate, try next; only return 404 after all fail.
+// LX topone service v3 — multi-source fallback, maintainable.
+// Order: XingHai (Kugou 320k / Migu) -> oiapi.net (Migu 128k, keyword direct) -> HYW (shared key, Migu contentId).
+// Each source is a small function; add/remove/swap sources by editing the SOURCES list.
+// Maintenance note: third-party backends change often. If a source starts failing, disable it here
+// and redeploy. The LX Music project (pdone/lx-music-source) is actively maintained — check it
+// for new/updated source backends when something breaks.
 const http = require('http');
 
 const SONGLOFT = 'http://107.175.85.200:58091';
 const GMD_SEARCH = SONGLOFT + '/api/v1/jsplugin/go-music-dl/api/search';
 const XH_TOKEN_URL = 'https://yy1.zddyr.top/lx/api/token.php';
 const XH_API = 'https://yy1.zddyr.top/lx/api/';
+const HYW_KEY = '6C1F-53W0-GRKI-EVFG'; // public shared key from lx-music-source; may be revoked
 const PORT = 8082;
+const FETCH_TIMEOUT_MS = 9000;
 
 let adminToken = '';
 let xhToken = '', xhTokenAt = 0;
 const DEVICE_ID = 'lx-svc-' + Math.random().toString(36).slice(2, 10);
 
+async function fetchJson(url, opts = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { ...opts, signal: c.signal });
+    return await r.json().catch(() => ({}));
+  } finally { clearTimeout(t); }
+}
+
 async function login(force) {
   if (adminToken && !force) return adminToken;
-  const r = await fetch(SONGLOFT + '/api/v1/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: process.env.SONGLOFT_ADMIN_PASSWORD || '' }) });
-  const j = await r.json();
+  const j = await fetchJson(SONGLOFT + '/api/v1/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: process.env.SONGLOFT_ADMIN_PASSWORD || '' }) });
   adminToken = j.access_token || j.token || '';
   return adminToken;
 }
 
 async function gmdSearch(keyword) {
   let tok = await login();
-  let r = await fetch(GMD_SEARCH, { method: 'POST', headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword, page: 1, limit: 10 }) });
-  let j = await r.json().catch(() => ({}));
-  if (!j.results && r.status === 401) {
+  let j = await fetchJson(GMD_SEARCH, { method: 'POST', headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword, page: 1, limit: 10 }) });
+  if (!j.results) {
     tok = await login(true);
-    r = await fetch(GMD_SEARCH, { method: 'POST', headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword, page: 1, limit: 10 }) });
-    j = await r.json().catch(() => ({}));
+    j = await fetchJson(GMD_SEARCH, { method: 'POST', headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword, page: 1, limit: 10 }) });
   }
   return j.results || [];
 }
 
+// ---------- Source 1: XingHai ----------
 async function xhGetToken(force) {
   if (xhToken && Date.now() - xhTokenAt < 240000 && !force) return xhToken;
   try {
-    const r = await fetch(`${XH_TOKEN_URL}?device_id=${DEVICE_ID}`, { headers: { 'User-Agent': 'lx-music', 'X-Client': 'XingHaiMusicSource/v3.2.22 (Linux)' } });
-    const j = await r.json();
+    const j = await fetchJson(`${XH_TOKEN_URL}?device_id=${DEVICE_ID}`, { headers: { 'User-Agent': 'lx-music', 'X-Client': 'XingHaiMusicSource/v3.2.22 (Linux)' } });
     const t = j && j.data && j.data.token;
     if (t) { xhToken = t; xhTokenAt = Date.now(); return xhToken; }
   } catch (e) { /* fall through */ }
-  if (xhToken) return xhToken; // keep old token rather than failing
+  if (xhToken) return xhToken;
   throw new Error('xh token unavailable');
 }
 
-async function xhResolve(source, name, singer, songmid, quality) {
-  const tok = await xhGetToken();
-  const u = `${XH_API}?source=${source}&name=${encodeURIComponent(name)}&singer=${encodeURIComponent(singer)}&songmid=${encodeURIComponent(songmid)}&quality=${quality}`;
-  const r = await fetch(u, { headers: { 'User-Agent': 'lx-music', 'X-Token': tok, 'X-Client': 'XingHaiMusicSource/v3.2.22 (Linux)' } });
-  return r.json();
-}
-
-async function topone(keyword) {
+async function xinghai(keyword) {
   const results = await gmdSearch(keyword);
   const pref = results.filter(r => r.source_data && (r.source_data.source === 'kugou' || r.source_data.source === 'migu'));
   const sorted = [...pref].sort((a, b) => (a.source_data.source === 'kugou' ? 0 : 1) - (b.source_data.source === 'kugou' ? 0 : 1));
@@ -65,12 +67,68 @@ async function topone(keyword) {
     const name = sd.name || item.title, singer = sd.artist || item.artist || '';
     for (const q of ['320k', '128k']) {
       try {
-        const res = await xhResolve(src, name, singer, songmid, q);
+        const tok = await xhGetToken();
+        const res = await fetchJson(`${XH_API}?source=${src}&name=${encodeURIComponent(name)}&singer=${encodeURIComponent(singer)}&songmid=${encodeURIComponent(songmid)}&quality=${q}`, { headers: { 'User-Agent': 'lx-music', 'X-Token': tok, 'X-Client': 'XingHaiMusicSource/v3.2.22 (Linux)' } });
         if (res && res.code === 200 && res.url) {
-          return { code: 0, msg: 'ok', data: { title: item.title, artist: item.artist || '', album: item.album || '', duration: item.duration || 0, cover_url: item.cover_url || '', url: res.url, plugin_entry_path: 'lx-xinghai', source_data: sd } };
+          return { title: item.title, artist: item.artist || '', album: item.album || '', duration: item.duration || 0, cover_url: item.cover_url || '', url: res.url, source: 'xinghai-' + src + '-' + q };
         }
-      } catch (e) { /* try next quality / next candidate */ }
+      } catch (e) { /* next */ }
     }
+  }
+  return null;
+}
+
+// ---------- Source 2: oiapi.net (Migu, keyword direct) ----------
+function oiapiTitleOk(song, keyword) {
+  if (!song) return false;
+  const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+  const want = norm(keyword.split(' ').pop()); // last token is usually the song title
+  const got = norm(song);
+  if (!got || !want) return false;
+  if (got !== want) return false;
+  if (/live|dj|伴奏|纯音乐|remix/i.test(song)) return false;
+  return true;
+}
+
+async function oiapi(keyword) {
+  for (let n = 1; n <= 3; n++) {
+    try {
+      const j = await fetchJson(`https://oiapi.net/api/MiGu_Music?msg=${encodeURIComponent(keyword)}&br=320&n=${n}`);
+      const d = j && j.data;
+      if (j && j.code === 1 && d && d.url && oiapiTitleOk(d.song, keyword)) {
+        return { title: d.song, artist: d.singer || '', album: '', duration: 0, cover_url: '', url: d.url, source: 'oiapi-migu-128k' };
+      }
+    } catch (e) { /* next n */ }
+  }
+  return null;
+}
+
+// ---------- Source 3: HYW (shared key, needs Migu contentId) ----------
+async function hyw(keyword) {
+  const results = await gmdSearch(keyword);
+  const migu = results.filter(r => r.source_data && r.source_data.source === 'migu');
+  for (const item of migu.slice(0, 3)) {
+    const sd = item.source_data;
+    const songId = String(sd.id).split('|')[0];
+    try {
+      const j = await fetchJson(`https://103.79.184.97/api/music/url?songId=${encodeURIComponent(songId)}&platform=mg&source=mg&quality=320k&name=${encodeURIComponent(item.title)}&singer=${encodeURIComponent(item.artist || '')}&key=${HYW_KEY}`);
+      if (j && j.code === 200 && j.url) {
+        return { title: item.title, artist: item.artist || '', album: item.album || '', duration: item.duration || 0, cover_url: item.cover_url || '', url: j.url, source: 'hyw-migu-320k' };
+      }
+    } catch (e) { /* next */ }
+  }
+  return null;
+}
+
+async function topone(keyword) {
+  const attempts = [xinghai, oiapi, hyw];
+  for (const fn of attempts) {
+    try {
+      const hit = await fn(keyword);
+      if (hit && hit.url) {
+        return { code: 0, msg: 'ok', data: { title: hit.title, artist: hit.artist, album: hit.album, duration: hit.duration, cover_url: hit.cover_url, url: hit.url, plugin_entry_path: 'lx-xinghai', source_data: { source: hit.source } } };
+      }
+    } catch (e) { /* try next source */ }
   }
   return { code: 404, msg: 'no_match_with_full_audio', data: null };
 }
@@ -95,4 +153,4 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404); res.end(JSON.stringify({ error: 'not found' }));
 });
 
-server.listen(PORT, () => console.log(`lx-topone v2 listening on :${PORT}`));
+server.listen(PORT, () => console.log(`lx-topone v3 (xinghai+oiapi+hyw) listening on :${PORT}`));
