@@ -1,5 +1,17 @@
-// LX topone service v3 — multi-source fallback, maintainable.
-// Order: XingHai (Kugou 320k / Migu) -> oiapi.net (Migu 128k, keyword direct) -> HYW (shared key, Migu contentId).
+// LX topone service v4 — multi-source fallback, maintainable.
+// Order: XingHai (Kugou 320k / Migu) -> oiapi.net (Migu 128k, keyword direct)
+//   -> HYW (shared key, Migu contentId) -> Luoyue v3 (QQ 320k, keyword -> songmid -> link).
+// Luoyue added 2026-12-04 at the user's request ("加上"): the StellarWave
+// source script he sent (anhe-player.loc.cc/sources/89b501e4bd.js, 星澜 v4.0.2)
+// is an LX Music script, not a Songloft plugin, so it cannot be added as-is;
+// only its 落月 QQ line is reused here, as a backup source.
+// Verified 2026-12-04 19:53 CST, real songmid 0039MnYb0qxYhV (周杰伦 晴天,
+// from QQ smartbox): v2 geturl returns 503 "系统运行错误！" (broken, skipped),
+// v3 song/link returns code 0 with a real QQ stream URL, and the first 10 KB
+// fetched from it is a valid MP3 (ID3 v2.3, MPEG Layer III, 320 kbps, 44.1 kHz).
+// 128k (quality=6) also verified. QQ mid lookup uses the QQ smartbox endpoint
+// (c.y.qq.com smartbox_new.fcg), which works from here; the full QQ search
+// endpoint (client_search_cp) returns HTTP 500 from here and is not used.
 // Each source is a small function; add/remove/swap sources by editing the SOURCES list.
 // Maintenance note: third-party backends change often. If a source starts failing, disable it here
 // and redeploy. The LX Music project (pdone/lx-music-source) is actively maintained — check it
@@ -11,6 +23,8 @@ const GMD_SEARCH = SONGLOFT + '/api/v1/jsplugin/go-music-dl/api/search';
 const XH_TOKEN_URL = 'https://yy1.zddyr.top/lx/api/token.php';
 const XH_API = 'https://yy1.zddyr.top/lx/api/';
 const HYW_KEY = '6C1F-53W0-GRKI-EVFG'; // public shared key from lx-music-source; may be revoked
+const QQ_SMARTBOX = 'https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg';
+const LUOYUE_V3 = 'https://api.vkeys.cn/music/tencent/song/link';
 const PORT = 8082;
 const FETCH_TIMEOUT_MS = 9000;
 
@@ -120,8 +134,53 @@ async function hyw(keyword) {
   return null;
 }
 
+// ---------- Source 4: Luoyue v3 (QQ, keyword -> songmid via QQ smartbox -> link) ----------
+// Luoyue is a link resolver only: it needs a QQ songmid, which GoMusicDL search
+// cannot provide (no QQ source configured, and QQ's full search API returns
+// HTTP 500 from here). The QQ smartbox suggestion endpoint does return song
+// mids and works from here, so it is used for the mid lookup. Only v3 is
+// used: v2 geturl is currently broken (503 "系统运行错误！", verified twice
+// with a real mid on 2026-12-04). Quality 8 = 320k, 6 = 128k.
+function luoyueTitleOk(name, singer, keyword) {
+  if (!name) return false;
+  const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+  const tokens = String(keyword || '').trim().split(/\s+/).filter(Boolean);
+  const wantTitle = norm(tokens[tokens.length - 1] || '');
+  if (!wantTitle || norm(name) !== wantTitle) return false;
+  if (/live|dj|伴奏|纯音乐|remix/i.test(name)) return false;
+  if (tokens.length > 1 && singer) {
+    const wantSinger = norm(tokens.slice(0, -1).join(''));
+    if (wantSinger && !norm(singer).includes(wantSinger) && !wantSinger.includes(norm(singer))) return false;
+  }
+  return true;
+}
+
+async function luoyue(keyword) {
+  let cands = [];
+  try {
+    const sb = await fetchJson(
+      `${QQ_SMARTBOX}?is_xml=0&format=json&key=${encodeURIComponent(keyword)}&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0`,
+      { headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://y.qq.com/' } }
+    );
+    const list = (sb && sb.data && sb.data.song && sb.data.song.itemlist) || [];
+    cands = list.filter(it => it && it.mid && luoyueTitleOk(it.name, it.singer, keyword)).slice(0, 3);
+  } catch (e) { /* no mid candidates */ }
+  for (const cand of cands) {
+    for (const q of [8, 6]) {
+      try {
+        const j = await fetchJson(`${LUOYUE_V3}?mid=${encodeURIComponent(cand.mid)}&quality=${q}`, { headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json' } });
+        const url = j && j.data && j.data.url;
+        if (j && j.code === 0 && url && /^https?:\/\/[^/]*qqmusic\.qq\.com\//.test(url)) {
+          return { title: cand.name, artist: cand.singer || '', album: '', duration: 0, cover_url: '', url, source: 'luoyue-qq-' + (q === 8 ? '320k' : '128k') };
+        }
+      } catch (e) { /* next quality / candidate */ }
+    }
+  }
+  return null;
+}
+
 async function topone(keyword) {
-  const attempts = [xinghai, oiapi, hyw];
+  const attempts = [xinghai, oiapi, hyw, luoyue];
   for (const fn of attempts) {
     try {
       const hit = await fn(keyword);
@@ -153,4 +212,4 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404); res.end(JSON.stringify({ error: 'not found' }));
 });
 
-server.listen(PORT, () => console.log(`lx-topone v3 (xinghai+oiapi+hyw) listening on :${PORT}`));
+server.listen(PORT, () => console.log(`lx-topone v4 (xinghai+oiapi+hyw+luoyue) listening on :${PORT}`));
