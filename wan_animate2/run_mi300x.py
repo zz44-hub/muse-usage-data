@@ -31,7 +31,9 @@ try:
 
     # ---- install DiffSynth ----
     if not os.path.exists(f"{BASE}/DiffSynth-Studio"):
-        sh(f"cd {BASE} && git clone --depth 1 https://github.com/modelscope/DiffSynth-Studio.git")
+        r = sh(f"cd {BASE} && git clone --depth 1 https://gh-proxy.com/https://github.com/modelscope/DiffSynth-Studio.git || git clone --depth 1 https://mirror.ghproxy.com/https://github.com/modelscope/DiffSynth-Studio.git || git clone --depth 1 https://github.com/modelscope/DiffSynth-Studio.git")
+        if r.returncode != 0:
+            sh(f"{PY} -m pip install -q diffsynth")
     sh(f"{PY} -m pip install -q ftfy modelscope imageio[ffmpeg] einops safetensors transformers accelerate peft")
     log("python:", PY)
     import importlib
@@ -49,7 +51,7 @@ try:
         log("diffsynth import ok after deps")
 
     # ---- inputs ----
-    sh(f"cd {BASE} && wget -q -O ref_image_hd.jpg https://raw.githubusercontent.com/zz44-hub/muse-usage-data/main/mimicmotion/ref_image_hd.jpg && wget -q -O pose_video.mp4 https://raw.githubusercontent.com/zz44-hub/muse-usage-data/main/mimicmotion/pose_video.mp4 && ls -la ref_image_hd.jpg pose_video.mp4")
+    sh(f"cd {BASE} && wget -q -O ref_image_hd.jpg https://cdn.jsdelivr.net/gh/zz44-hub/muse-usage-data@main/mimicmotion/ref_image_hd.jpg && wget -q -O pose_video.mp4 https://cdn.jsdelivr.net/gh/zz44-hub/muse-usage-data@main/mimicmotion/pose_video.mp4 && ls -la ref_image_hd.jpg pose_video.mp4")
     # driving frames: resample to 24fps, first 81 frames, center-crop 9:16, resize 576x1024
     sh(f"cd {BASE} && ffmpeg -y -v error -i pose_video.mp4 -vf \"fps=24,crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=720:1280\" -frames:v 81 drive_%03d.png && ls drive_*.png | wc -l")
     sh(f"cd {BASE} && python3 -c \"from PIL import Image; im=Image.open('ref_image_hd.jpg').convert('RGB'); im.resize((720,1280)).save('ref_576.jpg'); print('ref saved', im.size)\"")
@@ -72,7 +74,7 @@ try:
         "computation_dtype": torch.bfloat16,
         "computation_device": "cuda",
     }
-    sh(f"cd {BASE} && wget -q -O Wan2.1_VAE.pth https://huggingface.co/Wan-AI/Wan2.1-T2V-14B/resolve/main/Wan2.1_VAE.pth && ls -la Wan2.1_VAE.pth")
+    sh(f"cd {BASE} && wget -q -O Wan2.1_VAE.pth https://modelscope.cn/models/Wan-AI/Wan2.1-T2V-14B/resolve/master/Wan2.1_VAE.pth && ls -la Wan2.1_VAE.pth")
     log("loading pipeline (downloading weights, this is the long part)...")
     t0 = time.time()
     pipe = WanVideoPipeline.from_pretrained(
