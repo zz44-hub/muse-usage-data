@@ -32,6 +32,11 @@ try:
         sh("cd /tmp/work && git clone --depth 1 https://github.com/modelscope/DiffSynth-Studio.git")
     sh(f"{PY} -m pip install -q ftfy modelscope entropack imageio[ffmpeg]")
     log("python:", PY)
+    import importlib
+    if "/tmp/work/DiffSynth-Studio" not in sys.path:
+        sys.path.insert(0, "/tmp/work/DiffSynth-Studio")
+    importlib.invalidate_caches()
+    log("repo contents:", os.listdir("/tmp/work/DiffSynth-Studio")[:12] if os.path.exists("/tmp/work/DiffSynth-Studio") else "MISSING")
     try:
         import diffsynth
         log("diffsynth import ok")
