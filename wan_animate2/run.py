@@ -64,14 +64,13 @@ try:
 
     vram_config = {
         "offload_dtype": torch.bfloat16,
-        "offload_device": "cpu",
+        "offload_device": "disk",
         "onload_dtype": torch.bfloat16,
         "onload_device": "cpu",
         "preparing_dtype": torch.bfloat16,
         "preparing_device": "cuda",
         "computation_dtype": torch.bfloat16,
         "computation_device": "cuda",
-        "quantize": QuantizeConfig(method="entropack_lossy_quant_int8_raw"),
     }
     log("loading pipeline (downloading weights, this is the long part)...")
     t0 = time.time()
