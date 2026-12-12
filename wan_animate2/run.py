@@ -1,6 +1,8 @@
 
 import os, sys, time, traceback, subprocess, shutil
 sys.path.insert(0, '/tmp/work/DiffSynth-Studio')
+os.environ['DIFFSYNTH_DOWNLOAD_SOURCE'] = 'HuggingFace'
+os.environ['HF_HUB_ENABLE_HF_TRANSFER'] = '1'
 PY = sys.executable
 
 LOG = "/kaggle/working/run.log"
@@ -30,7 +32,7 @@ try:
     # ---- install DiffSynth ----
     if not os.path.exists("/tmp/work/DiffSynth-Studio"):
         sh("cd /tmp/work && git clone --depth 1 https://github.com/modelscope/DiffSynth-Studio.git")
-    sh(f"{PY} -m pip install -q ftfy modelscope entropack imageio[ffmpeg]")
+    sh(f"{PY} -m pip install -q ftfy modelscope entropack imageio[ffmpeg] hf_transfer")
     log("python:", PY)
     import importlib
     if "/tmp/work/DiffSynth-Studio" not in sys.path:
