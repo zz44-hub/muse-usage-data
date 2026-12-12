@@ -72,6 +72,7 @@ try:
         "computation_dtype": torch.bfloat16,
         "computation_device": "cuda",
     }
+    sh("cd /tmp/work && wget -q -O Wan2.1_VAE.pth https://huggingface.co/Wan-AI/Wan2.1-T2V-14B/resolve/main/Wan2.1_VAE.pth && ls -la Wan2.1_VAE.pth")
     log("loading pipeline (downloading weights, this is the long part)...")
     t0 = time.time()
     pipe = WanVideoPipeline.from_pretrained(
@@ -81,7 +82,7 @@ try:
             ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="wan_animate_2/wan_animate_2_bf16_distillation.safetensors", **vram_config),
             ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="videomodel/Wan-AI/models_t5_umt5-xxl-enc-bf16.pth", **vram_config),
             ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="videomodel/Wan-AI/models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth", **vram_config),
-            ModelConfig(model_id="Wan-AI/Wan2.1-T2V-14B", origin_file_pattern="Wan2.1_VAE.pth", **vram_config),
+            ModelConfig(path="/tmp/work/Wan2.1_VAE.pth", **vram_config),
         ],
         tokenizer_config=ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="videomodel/Wan-AI/umt5-xxl/"),
         vram_limit=torch.cuda.mem_get_info("cuda")[1] / (1024 ** 3) - 1,
