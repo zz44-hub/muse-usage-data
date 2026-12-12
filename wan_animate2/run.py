@@ -64,7 +64,7 @@ try:
 
     vram_config = {
         "offload_dtype": torch.bfloat16,
-        "offload_device": "disk",
+        "offload_device": "cpu",
         "onload_dtype": torch.bfloat16,
         "onload_device": "cpu",
         "preparing_dtype": torch.bfloat16,
