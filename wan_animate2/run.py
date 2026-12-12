@@ -63,9 +63,9 @@ try:
     from diffsynth.core.quant import QuantizeConfig
 
     vram_config = {
-        "offload_dtype": torch.bfloat16,
-        "offload_device": "disk",
-        "onload_dtype": torch.bfloat16,
+        "offload_dtype": torch.float8_e4m3fn,
+        "offload_device": "cpu",
+        "onload_dtype": torch.float8_e4m3fn,
         "onload_device": "cpu",
         "preparing_dtype": torch.bfloat16,
         "preparing_device": "cuda",
