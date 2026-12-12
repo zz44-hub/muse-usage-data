@@ -1,0 +1,110 @@
+
+import os, sys, time, traceback, subprocess, shutil
+sys.path.insert(0, '/tmp/work/DiffSynth-Studio')
+PY = sys.executable
+
+LOG = "/kaggle/working/run.log"
+def log(*a):
+    msg = f"[{time.strftime('%H:%M:%S')}] " + " ".join(str(x) for x in a)
+    print(msg, flush=True)
+    with open(LOG, "a") as f:
+        f.write(msg + "\n")
+
+def sh(cmd, **kw):
+    log("RUN:", cmd[:200])
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, **kw)
+    tail = (r.stdout or "")[-1500:] + (r.stderr or "")[-1500:]
+    log("exit", r.returncode, tail.replace("\n", " | ")[-1200:])
+    return r
+
+try:
+    os.makedirs("/kaggle/working", exist_ok=True)
+    os.makedirs("/tmp/work", exist_ok=True)
+    os.chdir("/tmp/work")
+    log("start; disk free GB:", shutil.disk_usage("/tmp").free // 2**30)
+    import torch
+    log("torch", torch.__version__, "cuda", torch.cuda.is_available(),
+        torch.cuda.get_device_name(0) if torch.cuda.is_available() else "-",
+        "vram GB", round(torch.cuda.mem_get_info(0)[1]/2**30, 1) if torch.cuda.is_available() else "-")
+
+    # ---- install DiffSynth ----
+    if not os.path.exists("/tmp/work/DiffSynth-Studio"):
+        sh("cd /tmp/work && git clone --depth 1 https://github.com/modelscope/DiffSynth-Studio.git")
+    sh(f"{PY} -m pip install -q ftfy modelscope entropack imageio[ffmpeg]")
+    log("python:", PY)
+    try:
+        import diffsynth
+        log("diffsynth import ok")
+    except Exception as e:
+        log("diffsynth import failed, installing deps:", repr(e))
+        sh(f"{PY} -m pip install -q -e /tmp/work/DiffSynth-Studio")
+        import diffsynth
+        log("diffsynth import ok after deps")
+
+    # ---- inputs ----
+    sh("cd /tmp/work && wget -q -O ref_image_hd.jpg https://raw.githubusercontent.com/zz44-hub/muse-usage-data/main/mimicmotion/ref_image_hd.jpg && wget -q -O pose_video.mp4 https://raw.githubusercontent.com/zz44-hub/muse-usage-data/main/mimicmotion/pose_video.mp4 && ls -la ref_image_hd.jpg pose_video.mp4")
+    # driving frames: resample to 24fps, first 81 frames, center-crop 9:16, resize 576x1024
+    sh("cd /tmp/work && ffmpeg -y -v error -i pose_video.mp4 -vf \"fps=24,crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=576:1024\" -frames:v 81 drive_%03d.png && ls drive_*.png | wc -l")
+    sh("cd /tmp/work && python3 -c \"from PIL import Image; im=Image.open('ref_image_hd.jpg').convert('RGB'); im.resize((576,1024)).save('ref_576.jpg'); print('ref saved', im.size)\"")
+
+    # ---- load pipeline ----
+    os.environ["MODELSCOPE_CACHE"] = "/tmp/modelscope_cache"
+    os.environ["HF_HOME"] = "/tmp/hf_cache"
+    from PIL import Image
+    from diffsynth.utils.data import save_video, VideoData
+    from diffsynth.pipelines.wan_video import WanVideoPipeline, ModelConfig
+    from diffsynth.core.quant import QuantizeConfig
+
+    vram_config = {
+        "offload_dtype": torch.bfloat16,
+        "offload_device": "disk",
+        "onload_dtype": torch.bfloat16,
+        "onload_device": "cpu",
+        "preparing_dtype": torch.bfloat16,
+        "preparing_device": "cuda",
+        "computation_dtype": torch.bfloat16,
+        "computation_device": "cuda",
+        "quantize": QuantizeConfig(method="entropack_lossy_quant_int8_raw"),
+    }
+    log("loading pipeline (downloading weights, this is the long part)...")
+    t0 = time.time()
+    pipe = WanVideoPipeline.from_pretrained(
+        torch_dtype=torch.bfloat16,
+        device="cuda",
+        model_configs=[
+            ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="wan_animate_2/wan_animate_2_bf16_distillation.safetensors", **vram_config),
+            ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="videomodel/Wan-AI/models_t5_umt5-xxl-enc-bf16.pth", **vram_config),
+            ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="videomodel/Wan-AI/models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth", **vram_config),
+            ModelConfig(model_id="Wan-AI/Wan2.1-T2V-14B", origin_file_pattern="Wan2.1_VAE.pth", **vram_config),
+        ],
+        tokenizer_config=ModelConfig(model_id="Wan-AI/Wan2.2-Animate-2-14B", origin_file_pattern="videomodel/Wan-AI/umt5-xxl/"),
+        vram_limit=torch.cuda.mem_get_info("cuda")[1] / (1024 ** 3) - 1,
+    )
+    log("pipeline loaded in", round(time.time()-t0), "s")
+
+    reference_image = Image.open("/tmp/work/ref_576.jpg").convert("RGB")
+    import glob
+    drive_files = sorted(glob.glob("/tmp/work/drive_*.png"))
+    log("driving frames:", len(drive_files))
+    reference_video = [Image.open(f).convert("RGB") for f in drive_files]
+    num_frames = len(reference_video)
+
+    log("generating sample", num_frames, "frames 576x1024 ...")
+    t0 = time.time()
+    video = pipe(
+        prompt="人物外观描述：一名年轻女性，棕色大波浪长发过肩，皮肤白皙，鹅蛋脸，穿浅蓝色短款上衣和深色高腰短裤。背景描述：背景为纯色浅灰色影棚，干净无杂物。",
+        animate2_prompt_ref="视频中的人在跳舞，背景静止",
+        animate2_reference_image=reference_image,
+        animate2_reference_video=reference_video,
+        kv_compress_config=[{"method": "entropack", "target_bpp": 6.0}],
+        animate2_log_scale=-1.3,
+        num_frames=num_frames, height=1024, width=576,
+        num_inference_steps=10, cfg_scale=1.0,
+        seed=0, tiled=True,
+    )
+    log("generated in", round(time.time()-t0), "s; frames:", len(video))
+    out = "/kaggle/working/sample_wan_animate2.mp4"
+    save_video(video, out, fps=24, quality=5)
+    log("SAMPLE DONE:", out, os.path.getsize(out))
+except Exception:
+    log("FAILED:\n" + traceback.format_exc())
